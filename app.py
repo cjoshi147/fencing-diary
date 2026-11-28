@@ -43,6 +43,35 @@ def normalize_name(value):
     return " ".join(clean_text(value).casefold().split())
 
 
+# Region filtering is a display operation, not a rating calculation.
+ACT_REGION_NAMES = {"act", "australian capital territory"}
+ACT_CLUB_NAMES = {
+    "lancaster", "lancaster fencing club", "lancfc", "lfc",
+    "maison", "maison escrime", "maison escrime fencing club", "mais", "maisefc",
+    "masters", "masters fencing club", "mastfc", "mast",
+    "anu", "anu fencing club", "australian national university fencing club",
+    "canberra school of fencing", "csf",
+}
+
+
+def is_act_fencer(row):
+    region = normalize_name(row.get("region"))
+    if region:
+        return region in ACT_REGION_NAMES
+    return normalize_name(row.get("club")) in ACT_CLUB_NAMES
+
+
+def regional_strength_view(leaderboard, act_only=False):
+    """Preserve global ratings/ranks; add a rank within the displayed region."""
+    return [
+        dict(row, regional_rank=i)
+        for i, row in enumerate(
+            (row for row in leaderboard if not act_only or is_act_fencer(row)),
+            start=1,
+        )
+    ]
+
+
 def canonical_weapon(value):
     raw = normalize_name(value)
     if raw in {"epee", "épée"}:
@@ -2949,6 +2978,23 @@ elif page == "👤 Opponents":
         if details:
             st.caption(" • ".join(details))
 
+        with st.expander("Edit region / state"):
+            with st.form(f"edit_region_{selected_id}"):
+                edited_region = st.text_input(
+                    "Region / state", value=clean_text(selected.get("region")),
+                    help="For example: ACT, NSW, VIC, QLD. This controls regional ranking filters.",
+                )
+                save_region = st.form_submit_button("Save region")
+            if save_region:
+                try:
+                    supabase.table("opponents").update({
+                        "region": edited_region.strip() or None
+                    }).eq("id", selected_id).execute()
+                    st.success("Region saved.")
+                    st.rerun()
+                except Exception:
+                    st.error("Could not save the region. Please try again.")
+
         if selected.get("notes"):
             st.write("**Opponent notes**")
             st.write(selected["notes"])
@@ -4523,24 +4569,37 @@ elif page == "📈 Strength Rankings":
         weapon_data["leaderboard"]
     )
 
+    ranking_scope = st.radio(
+        "Ranking region", ["All regions", "ACT only"],
+        horizontal=True, key="strength_region_scope",
+    )
+    act_only = ranking_scope == "ACT only"
+    regional_board = regional_strength_view(leaderboard, act_only)
+    if act_only:
+        st.caption(
+            "ACT fencers ranked using all their competition results, including national events. "
+            "Profiles with an ACT region or a recognised ACT club and no recorded region are included. "
+            "Missing regions can be corrected in Opponents."
+        )
+
     col1, col2, col3 = st.columns(3)
 
     with col1:
         st.metric(
-            "Rated fencers",
-            len(leaderboard),
+            "ACT rated fencers" if act_only else "Rated fencers",
+            len(regional_board),
         )
 
     with col2:
         st.metric(
-            "Competition bouts",
+            "All-region bouts",
             weapon_data["bout_count"],
         )
 
     with col3:
         established_count = sum(
             1
-            for row in leaderboard
+            for row in regional_board
             if row["status"] == "Established"
         )
 
@@ -4676,21 +4735,23 @@ elif page == "📈 Strength Rankings":
                 )
 
             with col_c:
-                if my_form_row[
-                    "estimated_rank"
-                ]:
+                if act_only:
+                    if is_act_fencer(me):
+                        act_others = [row for row in regional_board if row["fencer_id"] != me["id"]]
+                        act_form_rank = 1 + sum(
+                            row["rating"] > my_form_row["current_form_rating"] for row in act_others
+                        )
+                        st.metric("ACT form-equivalent rank", f"#{act_form_rank}/{len(act_others) + 1}")
+                    else:
+                        st.metric("ACT form-equivalent rank", "—")
+                        st.caption("Set your profile region to ACT if applicable.")
+                elif my_form_row["estimated_rank"]:
                     st.metric(
                         "Form-equivalent rank",
-                        (
-                            f"#{my_form_row['estimated_rank']}"
-                            f"/{my_form_row['ranking_pool_size']}"
-                        ),
+                        f"#{my_form_row['estimated_rank']}/{my_form_row['ranking_pool_size']}",
                     )
                 else:
-                    st.metric(
-                        "Form-equivalent rank",
-                        "—",
-                    )
+                    st.metric("Form-equivalent rank", "—")
 
             st.caption(
                 "This overlay uses your recent training results against "
@@ -4703,6 +4764,8 @@ elif page == "📈 Strength Rankings":
             f"No imported {weapon} competition bouts yet."
         )
 
+    elif not regional_board:
+        st.info("No rated ACT fencers found. Check the region fields in Opponents.")
     else:
         minimum_bouts = st.selectbox(
             "Minimum competition bouts",
@@ -4712,7 +4775,7 @@ elif page == "📈 Strength Rankings":
 
         filtered = [
             row
-            for row in leaderboard
+            for row in regional_board
             if row["bouts"] >= minimum_bouts
         ]
 
@@ -4722,6 +4785,8 @@ elif page == "📈 Strength Rankings":
             )
 
         else:
+            if act_only:
+                st.caption("ACT rank is within the complete ACT field; overall rank is across all regions. The minimum-bout filter hides rows without renumbering ranks.")
             display_rows = []
 
             for row in filtered:
@@ -4735,7 +4800,8 @@ elif page == "📈 Strength Rankings":
                 )
 
                 display_rows.append({
-                    "Rank": row["rank"],
+                    **({"ACT rank": row["regional_rank"], "Overall rank": row["rank"]}
+                       if act_only else {"Rank": row["rank"]}),
                     "Fencer": row["name"],
                     "Rating": round(
                         row["rating"]
@@ -4800,9 +4866,11 @@ elif page == "📈 Strength Rankings":
 
             with col_a:
                 st.metric(
-                    "App rank",
-                    f"#{selected_rating['rank']}",
+                    "ACT rank" if act_only else "App rank",
+                    f"#{selected_rating['regional_rank'] if act_only else selected_rating['rank']}",
                 )
+                if act_only:
+                    st.caption(f"Overall rank: #{selected_rating['rank']}")
 
             with col_b:
                 st.metric(
