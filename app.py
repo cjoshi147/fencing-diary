@@ -22,7 +22,7 @@ supabase = create_client(
 )
 
 st.title("🤺 Fencing Diary")
-st.caption("v0.7.0 · Individual opponent network")
+st.caption("v0.7.1 · Current and career strength")
 
 
 # ============================================================
@@ -287,9 +287,9 @@ STRENGTH_TOUCH_SHARE_WEIGHT = 0.50
 STRENGTH_PRIOR_PRECISION = 1.0
 STRENGTH_RATING_SCALE = 400.0 / np.log(10.0)
 STRENGTH_ESTABLISHED_BOUTS = 10
-STRENGTH_RECENCY_HALF_LIFE_DAYS = 180
-STRENGTH_RECENCY_FLOOR = 0.25
-STRENGTH_RECENT_FORM_DAYS = 180
+STRENGTH_RECENCY_HALF_LIFE_DAYS = 60
+STRENGTH_RECENCY_FLOOR = 0.02
+STRENGTH_RECENT_FORM_DAYS = 90
 
 
 def expected_score(rating_a, rating_b):
@@ -344,7 +344,7 @@ def competition_recency_weight(
     )
 
     if comp_date is None:
-        return 1.0, 0
+        return STRENGTH_RECENCY_FLOOR, 0
 
     age_days = max(
         0,
@@ -424,7 +424,7 @@ def network_bout_records(competitions, bouts, people, weapon, reference_date):
                   r["sb"] if r["a"] < r["b"] else r["sa"]))
 
 
-def fit_opponent_network(records, reference_date):
+def fit_opponent_network(records, reference_date, career=False):
     """Minimise weighted fractional logistic loss + Gaussian prior.
 
     Each edge compares two specific fencer IDs. All edges are fitted together.
@@ -440,7 +440,8 @@ def fit_opponent_network(records, reference_date):
     a = np.array([index[r["a"]] for r in records], dtype=int)
     b = np.array([index[r["b"]] for r in records], dtype=int)
     y = np.array([r["target"] for r in records], dtype=float)
-    w = np.array([competition_recency_weight(r["date"], reference_date)[0] for r in records])
+    w = (np.ones(len(records), dtype=float) if career else
+         np.array([competition_recency_weight(r["date"], reference_date)[0] for r in records]))
     degree = np.bincount(a, weights=w, minlength=n) + np.bincount(b, weights=w, minlength=n)
     prior = STRENGTH_PRIOR_PRECISION
     theta = np.zeros(n)
@@ -488,6 +489,9 @@ def calculate_strength_rankings():
     for weapon in ("Épée", "Foil", "Sabre"):
         records = network_bout_records(competitions, all_bouts, people, weapon, reference_date)
         ratings, links, components = fit_opponent_network(records, reference_date)
+        career_ratings, _, _ = fit_opponent_network(records, reference_date, career=True)
+        career_order = sorted(career_ratings, key=lambda fid: (-round(career_ratings[fid], 7), fid))
+        career_ranks = {fid: i + 1 for i, fid in enumerate(career_order)}
         by_person = {fid: [] for fid in ratings}
         for r in records:
             by_person[r["a"]].append(r)
@@ -543,8 +547,12 @@ def calculate_strength_rankings():
             leaderboard.append({"fencer_id": fid, "name": person["name"],
                 "club": clean_text(person.get("club")), "region": clean_text(person.get("region")),
                 "official_rank": person.get("official_rank"), "rating": rating, "bouts": len(mine),
+                "career_rating": career_ratings[fid], "career_rank": career_ranks[fid],
+                "current_vs_career": rating - career_ratings[fid],
                 "wins": wins, "losses": losses, "draws": draws, "win_rate": 100 * wins / len(mine),
-                "status": "Established" if len(mine) >= STRENGTH_ESTABLISHED_BOUTS and len(links[fid]) >= 5 else "Provisional",
+                "status": ("Stale: no recent bouts" if not recent_bouts else
+                           "Established" if effective >= STRENGTH_ESTABLISHED_BOUTS and len(links[fid]) >= 5
+                           else "Provisional"),
                 "effective_bouts": effective, "confidence": confidence,
                 "recent_bouts": recent_bouts, "recent_wins": recent_wins, "recent_losses": recent_losses,
                 "recent_draws": recent_draws, "recent_win_rate": 100 * recent_wins / recent_bouts if recent_bouts else 0,
@@ -1735,7 +1743,7 @@ if page == "🏠 Dashboard":
         )
 
     st.divider()
-    st.subheader("Competition strength")
+    st.subheader("Current competitive strength")
 
     me = get_me()
 
@@ -1808,6 +1816,9 @@ if page == "🏠 Dashboard":
                     f"{rating_row['bouts']} total bouts • "
                     f"{rating_row['status']}"
                 )
+                st.caption(f"Career strength: {rating_row['career_rating']:.0f} • "
+                           f"Career overall rank #{rating_row['career_rank']} • "
+                           f"Current − career: {rating_row['current_vs_career']:+.0f}")
 
     st.divider()
     st.subheader("Current form estimate")
@@ -2524,7 +2535,7 @@ elif page == "👤 Opponents":
             st.write("**Opponent notes**")
             st.write(selected["notes"])
 
-        st.subheader("Competition strength")
+        st.subheader("Current competitive strength")
 
         selected_strength_data = (
             calculate_strength_rankings()
@@ -4067,7 +4078,7 @@ elif page == "📈 Strength Rankings":
     st.header("📈 Strength Rankings")
 
     st.caption(
-        "Whole-network competition strength: exact opponents, results and touches. "
+        "Current competitive strength: exact opponents, results and touches, emphasising recent bouts. "
         "No points for event prestige, DE round, seeding or final placing."
     )
 
@@ -4099,6 +4110,15 @@ elif page == "📈 Strength Rankings":
     )
     act_only = ranking_scope == "ACT only"
     regional_board = regional_strength_view(leaderboard, act_only)
+    career_board = sorted(regional_board, key=lambda r: (r["career_rank"], r["fencer_id"]))
+    career_scope_ranks = {r["fencer_id"]: i + 1 for i, r in enumerate(career_board)}
+    ranking_period = st.radio("Ranking basis", ["Current strength", "Career strength"],
+                              horizontal=True, key="strength_period_v071")
+    career_view = ranking_period == "Career strength"
+    display_board = career_board if career_view else regional_board
+    st.caption("Current strength prioritises recent bouts; career strength weights all recorded bouts equally. "
+               "Neither uses final placing or competition category. Old-only ratings drift toward 1500; "
+               "low-coverage and stale estimates should not be treated as precise ranks.")
     if act_only:
         st.caption(
             "ACT fencers ranked using all their competition results, including national events. "
@@ -4136,7 +4156,7 @@ elif page == "📈 Strength Rankings":
         st.warning(f"There are {weapon_data['component_count']} disconnected opponent networks for this weapon. "
                    "Ranks across these groups are provisional comparisons on a shared 1500 prior, not demonstrated relative strength.")
     if weapon_data["undated_bouts"]:
-        st.caption(f"{weapon_data['undated_bouts']} undated bouts use full weight and are excluded from rating history.")
+        st.caption(f"{weapon_data['undated_bouts']} undated bouts use minimal current weight, full career weight, and are excluded from rating history.")
 
     with st.expander("How the strength rating works"):
         st.write("Every scored competition bout links two exact fencer profiles. "
@@ -4148,11 +4168,12 @@ elif page == "📈 Strength Rankings":
         st.write("Poules and DEs have equal base weight, regardless of format or event category. "
                  "Final placing, seeding, competition prestige, and bracket progression never enter the fit.")
         st.write(f"Recency is weighted with a {STRENGTH_RECENCY_HALF_LIFE_DAYS}-day half-life "
-                 f"and a {STRENGTH_RECENCY_FLOOR:.0%} floor. A symmetric prior gently shrinks sparse "
+                 f"and a {STRENGTH_RECENCY_FLOOR:.0%} floor for current strength. Career strength uses equal weights. "
+                 "A symmetric prior gently shrinks sparse "
                  "ratings toward 1500 so one result cannot produce an extreme estimate. "
                  "The ACT filter changes the displayed fencers, not their evidence.")
         st.write("Evidence coverage is a heuristic using weighted bout volume and unique opponents, "
-                 "not a statistical confidence probability. Ratings are provisional below 10 bouts or 5 unique opponents. "
+                 "not a statistical confidence probability. Current ratings are provisional below 10 effective bouts or 5 unique opponents; no bouts within 90 days is marked stale. "
                  "Matchup estimates are approximate, not calibrated win probabilities.")
         st.write("Historical ratings are refitted using only results available on each date. "
                  "Last rated day change is the difference from the preceding dated network fit, "
@@ -4248,7 +4269,7 @@ elif page == "📈 Strength Rankings":
 
         filtered = [
             row
-            for row in regional_board
+            for row in display_board
             if row["bouts"] >= minimum_bouts
         ]
 
@@ -4273,12 +4294,13 @@ elif page == "📈 Strength Rankings":
                 )
 
                 display_rows.append({
-                    **({"ACT rank": row["regional_rank"], "Overall rank": row["rank"]}
-                       if act_only else {"Rank": row["rank"]}),
+                    **({"Current ACT rank": row["regional_rank"], "Current overall rank": row["rank"]}
+                       if act_only else {"Current rank": row["rank"]}),
                     "Fencer": row["name"],
-                    "Rating": round(
-                        row["rating"]
-                    ),
+                    "Current rating": round(row["rating"]),
+                    "Career rating": round(row["career_rating"]),
+                    "Career ACT rank" if act_only else "Career rank": career_scope_ranks[row["fencer_id"]],
+                    "Current − career": round(row["current_vs_career"]),
                     "Last rated day Δ": (
                         f"{row['last_comp_change']:+.0f}"
                     ),
@@ -4328,7 +4350,7 @@ elif page == "📈 Strength Rankings":
 
             with col_a:
                 st.metric(
-                    "ACT rank" if act_only else "App rank",
+                    "Current ACT rank" if act_only else "Current app rank",
                     f"#{selected_rating['regional_rank'] if act_only else selected_rating['rank']}",
                 )
                 if act_only:
@@ -4336,13 +4358,18 @@ elif page == "📈 Strength Rankings":
 
             with col_b:
                 st.metric(
-                    "Strength rating",
+                    "Current strength",
                     f"{selected_rating['rating']:.0f}",
                     delta=(
                         f"{selected_rating['last_comp_change']:+.0f} "
                         "last rated day"
                     ),
                 )
+
+            st.caption(f"Career strength: {selected_rating['career_rating']:.0f} • "
+                       f"Career {'ACT ' if act_only else ''}rank #{career_scope_ranks[selected_fencer_id]} • "
+                       f"Current minus career: {selected_rating['current_vs_career']:+.0f} points. "
+                       "This gap is not a measured change in ability.")
 
             col_c, col_d = st.columns(2)
 
@@ -4430,7 +4457,7 @@ elif page == "📈 Strength Rankings":
 
             if rating_history:
                 st.subheader(
-                    "Historical network estimates"
+                    "Current-strength estimates over time"
                 )
 
                 chart_rows = []
@@ -4440,7 +4467,7 @@ elif page == "📈 Strength Rankings":
                     start=1,
                 ):
                     chart_rows.append({
-                        "Step": step,
+                        "Date": point["date"],
                         "Rating": point[
                             "rating"
                         ],
@@ -4448,7 +4475,7 @@ elif page == "📈 Strength Rankings":
 
                 chart_df = pd.DataFrame(
                     chart_rows
-                ).set_index("Step")
+                ).set_index("Date")
 
                 st.line_chart(
                     chart_df["Rating"]
@@ -4721,8 +4748,8 @@ elif page == "📊 My Form":
                 "How current form works"
             ):
                 st.write(
-                    "Your **competition strength** remains the objective "
-                    "competition-only rating used on the leaderboard."
+                    "Your **current competitive strength** is the recent-weighted "
+                    "competition-only rating used for current form. Career strength is a separate all-history comparison."
                 )
 
                 st.write(
@@ -4741,8 +4768,7 @@ elif page == "📊 My Form":
                     f"Training uses **K = {FORM_TRAINING_K_FACTOR:.0f}** "
                     f"and a **{FORM_TRAINING_HALF_LIFE_DAYS}-day half-life**, "
                     f"with only a {FORM_TRAINING_FLOOR:.0%} long-term floor. "
-                    "That makes this deliberately much more responsive to "
-                    "recent improvement than the competition leaderboard."
+                    "This is a separate training signal, not a second competition result."
                 )
 
                 st.write(
