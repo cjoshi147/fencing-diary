@@ -1,6 +1,7 @@
 
 import streamlit as st
 import pandas as pd
+import numpy as np
 from supabase import create_client
 from datetime import date, datetime, timezone
 
@@ -21,6 +22,7 @@ supabase = create_client(
 )
 
 st.title("🤺 Fencing Diary")
+st.caption("v0.7.0 · Individual opponent network")
 
 
 # ============================================================
@@ -114,15 +116,25 @@ def get_active_session():
     return response.data[0] if response.data else None
 
 
+def fetch_all_rows(table_name):
+    rows = []
+    last_id = None
+    while True:
+        query = supabase.table(table_name).select("*")
+        if last_id is not None:
+            query = query.gt("id", last_id)
+        batch = query.order("id").limit(500).execute().data
+        if not batch:
+            return rows
+        rows.extend(batch)
+        next_id = batch[-1]["id"]
+        if last_id is not None and next_id <= last_id:
+            raise RuntimeError(f"{table_name} pagination failed to advance")
+        last_id = next_id
+
+
 def get_opponents():
-    return (
-        supabase
-        .table("opponents")
-        .select("*")
-        .order("name")
-        .execute()
-        .data
-    )
+    return sorted(fetch_all_rows("opponents"), key=lambda r: normalize_name(r.get("name")))
 
 
 def get_me():
@@ -157,25 +169,11 @@ def get_bouts():
 
 
 def get_sessions():
-    return (
-        supabase
-        .table("sessions")
-        .select("*")
-        .order("session_date", desc=True)
-        .execute()
-        .data
-    )
+    return sorted(fetch_all_rows("sessions"), key=lambda r: clean_text(r.get("session_date")), reverse=True)
 
 
 def get_competitions():
-    return (
-        supabase
-        .table("competitions")
-        .select("*")
-        .order("competition_date", desc=True)
-        .execute()
-        .data
-    )
+    return sorted(fetch_all_rows("competitions"), key=lambda r: clean_text(r.get("competition_date")), reverse=True)
 
 
 def get_competition_fencers(competition_id):
@@ -283,46 +281,15 @@ def dedupe_competition_bout_rows(rows):
 # ============================================================
 
 STRENGTH_START_RATING = 1500.0
-STRENGTH_K_FACTOR = 32.0
-# Blend the official result with share of touches scored.
+# Regularised Bradley–Terry-style fit on a fractional performance target.
+# Ability is fitted on the natural log-odds scale, then converted to rating points.
 STRENGTH_TOUCH_SHARE_WEIGHT = 0.50
-STRENGTH_DE_MULTIPLIER = 1.20
+STRENGTH_PRIOR_PRECISION = 1.0
+STRENGTH_RATING_SCALE = 400.0 / np.log(10.0)
 STRENGTH_ESTABLISHED_BOUTS = 10
-
-# Recent competitions should describe current strength more strongly
-# than old competitions. The effect of a result decays toward a 25%
-# floor, with a 180-day half-life.
 STRENGTH_RECENCY_HALF_LIFE_DAYS = 180
 STRENGTH_RECENCY_FLOOR = 0.25
 STRENGTH_RECENT_FORM_DAYS = 180
-
-# Competition-category weighting.
-#
-# Open/default competition results are the 1.00 baseline.
-# Novice-only events deliberately move the main strength rating less,
-# while higher-level events carry somewhat more rating information.
-STRENGTH_CATEGORY_WEIGHTS = {
-    "Novice": 0.55,
-    "Age Group": 0.75,
-    "Club": 0.80,
-    "Open": 1.00,
-    "State": 1.05,
-    "National": 1.15,
-    "International": 1.25,
-}
-
-DE_ROUND_ORDER = {
-    "T512": 0,
-    "T256": 1,
-    "T128": 2,
-    "T64": 3,
-    "T32": 4,
-    "T16": 5,
-    "T8": 6,
-    "QF": 6,
-    "SF": 7,
-    "FINAL": 8,
-}
 
 
 def expected_score(rating_a, rating_b):
@@ -333,7 +300,7 @@ def expected_score(rating_a, rating_b):
 
 
 def competition_performance_score(score_a, score_b):
-    """Symmetric score-sensitive Elo target; 0.5 for a tied bout.
+    """Symmetric score-sensitive performance target; 0.5 for a tied bout.
 
     Scores are normalized by total touches so 5-, 10- and 15-touch
     formats remain comparable. Official win/loss records are unchanged.
@@ -401,87 +368,6 @@ def competition_recency_weight(
     return weight, age_days
 
 
-def competition_category_weight(competition):
-    """Return (label, multiplier) for the strength model.
-
-    The explicit competitions.level field is used first. If it is blank,
-    the event/competition name is inspected so imported novice events are
-    still safely down-weighted. Unknown/open events use the Open baseline.
-    """
-    level_raw = clean_text(
-        competition.get("level")
-    )
-    event_raw = clean_text(
-        competition.get("event_name")
-    )
-    name_raw = clean_text(
-        competition.get("name")
-    )
-
-    combined = normalize_name(
-        " ".join(
-            value
-            for value in (
-                level_raw,
-                event_raw,
-                name_raw,
-            )
-            if value
-        )
-    )
-
-    explicit_map = {
-        "novice": "Novice",
-        "age group": "Age Group",
-        "age-group": "Age Group",
-        "youth": "Age Group",
-        "club": "Club",
-        "open": "Open",
-        "state": "State",
-        "national": "National",
-        "international": "International",
-    }
-
-    explicit_level = normalize_name(level_raw)
-
-    if explicit_level in explicit_map:
-        label = explicit_map[explicit_level]
-        return (
-            label,
-            STRENGTH_CATEGORY_WEIGHTS[label],
-        )
-
-    if (
-        "age group" in combined
-        or "agegroup" in combined
-        or "u15" in combined
-        or "u17" in combined
-        or "u20" in combined
-        or "youth" in combined
-    ):
-        label = "Age Group"
-    elif "novice" in combined:
-        label = "Novice"
-    elif "international" in combined:
-        label = "International"
-    elif (
-        "national" in combined
-        or "afc" in combined
-    ):
-        label = "National"
-    elif "state" in combined:
-        label = "State"
-    elif "club" in combined:
-        label = "Club"
-    else:
-        label = "Open"
-
-    return (
-        label,
-        STRENGTH_CATEGORY_WEIGHTS[label],
-    )
-
-
 def get_all_competition_bouts():
     # Keyset pagination avoids silently losing bouts at the API row limit.
     rows = []
@@ -501,572 +387,179 @@ def get_all_competition_bouts():
     return dedupe_competition_bout_rows(rows)
 
 
-def strength_batch_update(
-    batch,
-    ratings,
-    stats,
-    history,
-    competition,
-    stage_label,
-    stage_multiplier,
-    recency_multiplier=1.0,
-    category_multiplier=1.0,
-    category_label="Open",
-    age_days=0,
-):
-    """Apply one rating period.
+def network_bout_records(competitions, bouts, people, weapon, reference_date):
+    """Only exact participant IDs, scores, weapon and event date affect the fit.
 
-    Poules are treated as one rating period and each DE round is treated
-    as one rating period. Rating changes are multiplied by both the stage
-    multiplier, a recency multiplier, and a competition-category
-    multiplier. This lets current Open/State/National form drive the
-    main rating while novice-only results still contribute at reduced weight.
+    Event identity/stage remain available for reporting and duplicate detection.
+    Unknown dates have neutral recency weight but are flagged and omitted from history.
     """
-    if not batch:
-        return
-
-    participants = set()
-
-    for bout in batch:
-        a_id = bout.get("fencer_a_id")
-        b_id = bout.get("fencer_b_id")
-
-        if a_id is None or b_id is None or a_id == b_id:
+    comps = {c["id"]: c for c in competitions}
+    records = []
+    for bout in bouts:
+        comp = comps.get(bout.get("competition_id"))
+        if not comp or canonical_weapon(comp.get("weapon")) != weapon:
             continue
-
-        participants.add(a_id)
-        participants.add(b_id)
-
-    for fencer_id in participants:
-        ratings.setdefault(
-            fencer_id,
-            STRENGTH_START_RATING,
-        )
-
-        stats.setdefault(
-            fencer_id,
-            {
-                "bouts": 0,
-                "wins": 0,
-                "losses": 0,
-                "draws": 0,
-                "effective_bouts": 0.0,
-                "recent_bouts": 0,
-                "recent_wins": 0,
-                "recent_losses": 0,
-                "recent_draws": 0,
-                "last_competition_date": "",
-                "last_competition_name": "",
-            },
-        )
-
-        history.setdefault(
-            fencer_id,
-            [],
-        )
-
-    snapshot = {
-        fencer_id: ratings[fencer_id]
-        for fencer_id in participants
-    }
-
-    deltas = {
-        fencer_id: 0.0
-        for fencer_id in participants
-    }
-
-    competed = set()
-
-    for bout in batch:
-        a_id = bout.get("fencer_a_id")
-        b_id = bout.get("fencer_b_id")
-
-        if (
-            a_id is None
-            or b_id is None
-            or a_id == b_id
-            or a_id not in snapshot
-            or b_id not in snapshot
-        ):
+        a, b = bout.get("fencer_a_id"), bout.get("fencer_b_id")
+        if a == b or a not in people or b not in people:
             continue
-
-        score_a = bout.get("score_a")
-        score_b = bout.get("score_b")
-
-        if score_a is None or score_b is None:
-            continue
-
         try:
-            score_a = int(score_a)
-            score_b = int(score_b)
-        except (TypeError, ValueError):
+            sa, sb = int(bout["score_a"]), int(bout["score_b"])
+            if sa < 0 or sb < 0 or sa + sb == 0:
+                continue
+        except (KeyError, TypeError, ValueError, OverflowError):
             continue
-
-        if score_a > score_b:
-            actual_a = 1.0
-            actual_b = 0.0
-        elif score_a < score_b:
-            actual_a = 0.0
-            actual_b = 1.0
-        else:
-            actual_a = 0.5
-            actual_b = 0.5
-
-        if score_a < 0 or score_b < 0:
+        day = parse_competition_date(comp.get("competition_date"))
+        if day and day > reference_date:
             continue
+        records.append({"a": a, "b": b, "sa": sa, "sb": sb,
+                        "target": competition_performance_score(sa, sb),
+                        "date": day, "competition_id": comp["id"],
+                        "competition": clean_text(comp.get("name")),
+                        "event": clean_text(comp.get("event_name")),
+                        "stage": clean_text(bout.get("stage")),
+                        "round": clean_text(bout.get("round_name"))})
+    # Stable numeric input order, independent of event seeding or stored row order.
+    return sorted(records, key=lambda r: (r["date"] or date.min, min(r["a"], r["b"]),
+                  max(r["a"], r["b"]), r["sa"] if r["a"] < r["b"] else r["sb"],
+                  r["sb"] if r["a"] < r["b"] else r["sa"]))
 
-        performance_a = competition_performance_score(score_a, score_b)
-        performance_b = 1.0 - performance_a
 
-        expected_a = expected_score(
-            snapshot[a_id],
-            snapshot[b_id],
-        )
+def fit_opponent_network(records, reference_date):
+    """Minimise weighted fractional logistic loss + Gaussian prior.
 
-        expected_b = 1.0 - expected_a
+    Each edge compares two specific fencer IDs. All edges are fitted together.
+    A diagonal-preconditioned gradient step has a global curvature bound;
+    the positive prior makes the objective strictly convex, including isolated
+    components and unbeaten fencers. No dependencies beyond pandas/numpy.
+    """
+    ids = sorted({r[k] for r in records for k in ("a", "b")})
+    n = len(ids)
+    if not n:
+        return {}, {}, {}
+    index = {fid: i for i, fid in enumerate(ids)}
+    a = np.array([index[r["a"]] for r in records], dtype=int)
+    b = np.array([index[r["b"]] for r in records], dtype=int)
+    y = np.array([r["target"] for r in records], dtype=float)
+    w = np.array([competition_recency_weight(r["date"], reference_date)[0] for r in records])
+    degree = np.bincount(a, weights=w, minlength=n) + np.bincount(b, weights=w, minlength=n)
+    prior = STRENGTH_PRIOR_PRECISION
+    theta = np.zeros(n)
+    for _ in range(10000):
+        prob = 1.0 / (1.0 + np.exp(-np.clip(theta[a] - theta[b], -60, 60)))
+        residual = w * (prob - y)
+        grad = (np.bincount(a, weights=residual, minlength=n)
+                - np.bincount(b, weights=residual, minlength=n) + prior * theta)
+        if np.max(np.abs(grad)) < 1e-8:
+            break
+        theta -= grad / (prior + 0.5 * degree)
+    else:
+        raise RuntimeError("Opponent-network rating fit failed to converge")
 
-        k = (
-            STRENGTH_K_FACTOR
-            * stage_multiplier
-            * recency_multiplier
-            * category_multiplier
-        )
-
-        deltas[a_id] += (
-            k
-            * (performance_a - expected_a)
-        )
-
-        deltas[b_id] += (
-            k
-            * (performance_b - expected_b)
-        )
-
-        competed.add(a_id)
-        competed.add(b_id)
-
-        stats[a_id]["bouts"] += 1
-        stats[b_id]["bouts"] += 1
-
-        # Effective bouts are a confidence measure for current strength.
-        # One recent bout counts as 1.0; an old bout counts less.
-        effective_weight = (
-            recency_multiplier
-            * category_multiplier
-        )
-
-        stats[a_id]["effective_bouts"] += (
-            effective_weight
-        )
-        stats[b_id]["effective_bouts"] += (
-            effective_weight
-        )
-
-        is_recent = (
-            age_days
-            <= STRENGTH_RECENT_FORM_DAYS
-        )
-
-        if is_recent:
-            stats[a_id]["recent_bouts"] += 1
-            stats[b_id]["recent_bouts"] += 1
-
-        if actual_a == 1.0:
-            stats[a_id]["wins"] += 1
-            stats[b_id]["losses"] += 1
-
-            if is_recent:
-                stats[a_id]["recent_wins"] += 1
-                stats[b_id]["recent_losses"] += 1
-
-        elif actual_a == 0.0:
-            stats[a_id]["losses"] += 1
-            stats[b_id]["wins"] += 1
-
-            if is_recent:
-                stats[a_id]["recent_losses"] += 1
-                stats[b_id]["recent_wins"] += 1
-
-        else:
-            stats[a_id]["draws"] += 1
-            stats[b_id]["draws"] += 1
-
-            if is_recent:
-                stats[a_id]["recent_draws"] += 1
-                stats[b_id]["recent_draws"] += 1
-
-        for fencer_id in (a_id, b_id):
-            stats[fencer_id][
-                "last_competition_date"
-            ] = clean_text(
-                competition.get(
-                    "competition_date"
-                )
-            )
-
-            stats[fencer_id][
-                "last_competition_name"
-            ] = clean_text(
-                competition.get("name")
-            )
-
-    for fencer_id in competed:
-        ratings[fencer_id] += (
-            deltas[fencer_id]
-        )
-
-        history[fencer_id].append({
-            "date": clean_text(
-                competition.get(
-                    "competition_date"
-                )
-            ),
-            "competition": clean_text(
-                competition.get("name")
-            ),
-            "stage": stage_label,
-            "rating": ratings[fencer_id],
-            "change": deltas[fencer_id],
-            "recency_weight": recency_multiplier,
-            "category": category_label,
-            "category_weight": category_multiplier,
-            "combined_weight": (
-                recency_multiplier
-                * category_multiplier
-            ),
-            "age_days": age_days,
-        })
+    # Identify connected components. Relative ratings between disconnected
+    # components are prior-anchored, not demonstrated by actual bout evidence.
+    links = {fid: set() for fid in ids}
+    for r in records:
+        links[r["a"]].add(r["b"])
+        links[r["b"]].add(r["a"])
+    components = {}
+    for fid in ids:
+        if fid in components:
+            continue
+        stack = [fid]
+        group = {fid}
+        while stack:
+            for other in links[stack.pop()]:
+                if other not in group:
+                    group.add(other)
+                    stack.append(other)
+        for member in group:
+            components[member] = (fid, len(group))
+    return ({fid: float(STRENGTH_START_RATING + STRENGTH_RATING_SCALE * theta[i])
+             for i, fid in enumerate(ids)}, links, components)
 
 
 def calculate_strength_rankings():
-    """Calculate current competition-only strength rankings by weapon.
-
-    Model:
-    - All rated fencers start at 1500.
-    - Poule results use score-sensitive Elo-style updates (K=32).
-    - Rating targets blend 50% win/loss and 50% touch share.
-    - DE results are weighted 20% more strongly.
-    - Results are recency weighted: newer competitions move current
-      strength more than older competitions.
-    - Competition category also matters: novice-only events are
-      deliberately down-weighted, while State/National/International
-      events carry somewhat more weight than the Open baseline.
-    - Old results retain a 25% minimum influence rather than vanishing.
-    - Final placings are not separately scored because the individual
-      bouts that created those placings are already included.
-    - Training/diary bouts are excluded from the strength ranking.
-    """
+    """Current fit plus date-by-date historical fits (no future bouts in history)."""
     competitions = get_competitions()
-
-    competition_by_id = {
-        row["id"]: row
-        for row in competitions
-    }
-
     all_bouts = get_all_competition_bouts()
-
-    bouts_by_competition = {}
-
-    for bout in all_bouts:
-        competition_id = bout.get(
-            "competition_id"
-        )
-
-        if competition_id not in competition_by_id:
-            continue
-
-        bouts_by_competition.setdefault(
-            competition_id,
-            [],
-        ).append(bout)
-
-    chronological_competitions = sorted(
-        competitions,
-        key=lambda row: (
-            clean_text(
-                row.get(
-                    "competition_date"
-                )
-            ),
-            row.get("id", 0),
-        ),
-    )
-
-    results = {}
-
+    people = opponent_map()
     reference_date = date.today()
-
-    for weapon in (
-        "Épée",
-        "Foil",
-        "Sabre",
-    ):
-        ratings = {}
-        stats = {}
-        history = {}
-
-        competition_count = 0
-        processed_bouts = 0
-
-        for competition in chronological_competitions:
-            if canonical_weapon(
-                competition.get("weapon")
-            ) != weapon:
-                continue
-
-            competition_bouts = (
-                bouts_by_competition.get(
-                    competition["id"],
-                    [],
-                )
-            )
-
-            if not competition_bouts:
-                continue
-
-            competition_count += 1
-
-            recency_multiplier, age_days = (
-                competition_recency_weight(
-                    competition.get(
-                        "competition_date"
-                    ),
-                    reference_date,
-                )
-            )
-
-            (
-                category_label,
-                category_multiplier,
-            ) = competition_category_weight(
-                competition
-            )
-
-            poule_bouts = [
-                bout
-                for bout in competition_bouts
-                if normalize_name(
-                    bout.get("stage")
-                ) == "poule"
-            ]
-
-            if poule_bouts:
-                strength_batch_update(
-                    poule_bouts,
-                    ratings,
-                    stats,
-                    history,
-                    competition,
-                    "Poules",
-                    1.0,
-                    recency_multiplier,
-                    category_multiplier,
-                    category_label,
-                    age_days,
-                )
-
-                processed_bouts += len(
-                    poule_bouts
-                )
-
-            de_bouts = [
-                bout
-                for bout in competition_bouts
-                if normalize_name(
-                    bout.get("stage")
-                ) == "de"
-            ]
-
-            de_groups = {}
-
-            for bout in de_bouts:
-                raw_round = clean_text(
-                    bout.get("round_name")
-                )
-
-                round_key = (
-                    raw_round.upper()
-                    if raw_round
-                    else "DE"
-                )
-
-                de_groups.setdefault(
-                    round_key,
-                    [],
-                ).append(bout)
-
-            for round_key in sorted(
-                de_groups.keys(),
-                key=lambda key: (
-                    DE_ROUND_ORDER.get(
-                        key,
-                        999,
-                    ),
-                    key,
-                ),
-            ):
-                batch = de_groups[
-                    round_key
-                ]
-
-                strength_batch_update(
-                    batch,
-                    ratings,
-                    stats,
-                    history,
-                    competition,
-                    round_key,
-                    STRENGTH_DE_MULTIPLIER,
-                    recency_multiplier,
-                    category_multiplier,
-                    category_label,
-                    age_days,
-                )
-
-                processed_bouts += len(
-                    batch
-                )
-
-        people = opponent_map()
+    results = {}
+    for weapon in ("Épée", "Foil", "Sabre"):
+        records = network_bout_records(competitions, all_bouts, people, weapon, reference_date)
+        ratings, links, components = fit_opponent_network(records, reference_date)
+        by_person = {fid: [] for fid in ratings}
+        for r in records:
+            by_person[r["a"]].append(r)
+            by_person[r["b"]].append(r)
+        history = {fid: [] for fid in ratings}
+        dated = {}
+        for r in records:
+            if r["date"] is not None:
+                dated.setdefault(r["date"], []).append(r)
+        cumulative = []
+        previous = {}
+        for day, day_records in sorted(dated.items()):
+            cumulative.extend(day_records)
+            day_ratings, _, _ = fit_opponent_network(cumulative, day)
+            participants = {r[k] for r in day_records for k in ("a", "b")}
+            for fid in participants:
+                names = sorted({r["competition"] for r in day_records if fid in (r["a"], r["b"])})
+                history[fid].append({"date": day.isoformat(), "competition": "; ".join(names),
+                                     "stage": "All bouts on date", "rating": day_ratings[fid],
+                                     "change": day_ratings[fid] - previous.get(fid, STRENGTH_START_RATING)})
+            previous = day_ratings
         leaderboard = []
-
-        for fencer_id, rating in ratings.items():
-            stat = stats[fencer_id]
-            person = people.get(fencer_id)
-
-            if not person:
-                continue
-
-            bout_count = stat["bouts"]
-
-            win_rate = (
-                stat["wins"]
-                / bout_count
-                * 100
-                if bout_count
-                else 0
-            )
-
-            status = (
-                "Established"
-                if bout_count
-                >= STRENGTH_ESTABLISHED_BOUTS
-                else "Provisional"
-            )
-
-            effective_bouts = stat[
-                "effective_bouts"
-            ]
-
-            confidence = (
-                100.0
-                * (
-                    1.0
-                    - 0.5 ** (
-                        effective_bouts / 8.0
-                    )
-                )
-            )
-
-            confidence = min(
-                99.0,
-                confidence,
-            )
-
-            latest_date = stat[
-                "last_competition_date"
-            ]
-
-            last_comp_change = sum(
-                point["change"]
-                for point in history.get(
-                    fencer_id,
-                    [],
-                )
-                if point.get("date")
-                == latest_date
-            )
-
-            recent_bouts = stat[
-                "recent_bouts"
-            ]
-
-            recent_win_rate = (
-                stat["recent_wins"]
-                / recent_bouts
-                * 100
-                if recent_bouts
-                else 0
-            )
-
-            leaderboard.append({
-                "fencer_id": fencer_id,
-                "name": person["name"],
-                "club": clean_text(
-                    person.get("club")
-                ),
-                "region": clean_text(
-                    person.get("region")
-                ),
-                "official_rank": (
-                    person.get(
-                        "official_rank"
-                    )
-                ),
-                "rating": rating,
-                "bouts": bout_count,
-                "wins": stat["wins"],
-                "losses": stat["losses"],
-                "draws": stat["draws"],
-                "win_rate": win_rate,
-                "status": status,
-                "effective_bouts": effective_bouts,
-                "confidence": confidence,
-                "recent_bouts": recent_bouts,
-                "recent_wins": stat["recent_wins"],
-                "recent_losses": stat["recent_losses"],
-                "recent_draws": stat["recent_draws"],
-                "recent_win_rate": recent_win_rate,
-                "last_comp_change": last_comp_change,
-                "last_competition_date": stat[
-                    "last_competition_date"
-                ],
-                "last_competition_name": stat[
-                    "last_competition_name"
-                ],
-            })
-
-        leaderboard.sort(
-            key=lambda row: (
-                -row["rating"],
-                -row["bouts"],
-                normalize_name(
-                    row["name"]
-                ),
-            )
-        )
-
-        for rank, row in enumerate(
-            leaderboard,
-            start=1,
-        ):
+        for fid, rating in ratings.items():
+            person = people[fid]
+            mine = by_person[fid]
+            wins = losses = draws = recent_wins = recent_losses = recent_draws = 0
+            effective = 0.0
+            latest = None
+            opponent_evidence = []
+            for r in mine:
+                other = r["b"] if r["a"] == fid else r["a"]
+                sa, sb = (r["sa"], r["sb"]) if r["a"] == fid else (r["sb"], r["sa"])
+                actual = competition_performance_score(sa, sb)
+                expected = expected_score(rating, ratings[other])
+                weight, age = competition_recency_weight(r["date"], reference_date)
+                effective += weight
+                recent = r["date"] is not None and age <= STRENGTH_RECENT_FORM_DAYS
+                wins += sa > sb; losses += sa < sb; draws += sa == sb
+                recent_wins += recent and sa > sb
+                recent_losses += recent and sa < sb
+                recent_draws += recent and sa == sb
+                if r["date"] is not None and (latest is None or r["date"] >= latest["date"]):
+                    latest = r
+                opponent_evidence.append({"date": r["date"].isoformat() if r["date"] else "Unknown",
+                    "opponent_id": other, "opponent": people[other]["name"], "opponent_rating": ratings[other],
+                    "score": f"{sa}–{sb}", "result": "W" if sa > sb else "L" if sa < sb else "D",
+                    "actual": actual, "expected": expected, "residual": actual - expected,
+                    "weight": weight, "competition": r["competition"], "stage": r["stage"]})
+            recent_bouts = recent_wins + recent_losses + recent_draws
+            # Evidence coverage indicator, not a statistical probability or interval.
+            # Repeated bouts against one person do not establish broad network coverage.
+            confidence = min(99.0, 100 * (1 - 0.5 ** (effective / 8.0)) * min(1.0, len(links[fid]) / 5.0))
+            leaderboard.append({"fencer_id": fid, "name": person["name"],
+                "club": clean_text(person.get("club")), "region": clean_text(person.get("region")),
+                "official_rank": person.get("official_rank"), "rating": rating, "bouts": len(mine),
+                "wins": wins, "losses": losses, "draws": draws, "win_rate": 100 * wins / len(mine),
+                "status": "Established" if len(mine) >= STRENGTH_ESTABLISHED_BOUTS and len(links[fid]) >= 5 else "Provisional",
+                "effective_bouts": effective, "confidence": confidence,
+                "recent_bouts": recent_bouts, "recent_wins": recent_wins, "recent_losses": recent_losses,
+                "recent_draws": recent_draws, "recent_win_rate": 100 * recent_wins / recent_bouts if recent_bouts else 0,
+                "last_comp_change": history[fid][-1]["change"] if history[fid] else 0.0,
+                "last_competition_date": latest["date"].isoformat() if latest else "",
+                "last_competition_name": latest["competition"] if latest else "",
+                "unique_opponents": len(links[fid]), "component_id": components[fid][0],
+                "component_size": components[fid][1], "opponent_evidence": opponent_evidence})
+        leaderboard.sort(key=lambda r: (-round(r["rating"], 7), -r["bouts"], normalize_name(r["name"]), r["fencer_id"]))
+        for rank, row in enumerate(leaderboard, 1):
             row["rank"] = rank
-
-        by_id = {
-            row["fencer_id"]: row
-            for row in leaderboard
-        }
-
-        results[weapon] = {
-            "leaderboard": leaderboard,
-            "by_id": by_id,
-            "history": history,
-            "competition_count": (
-                competition_count
-            ),
-            "bout_count": processed_bouts,
-        }
-
+        results[weapon] = {"leaderboard": leaderboard, "by_id": {r["fencer_id"]: r for r in leaderboard},
+                           "history": history, "competition_count": len({r["competition_id"] for r in records}),
+                           "bout_count": len(records), "component_count": len({c[0] for c in components.values()}),
+                           "undated_bouts": sum(r["date"] is None for r in records)}
     return results
 
 
@@ -1200,14 +693,7 @@ def calculate_my_current_form(strength_data=None):
         for row in sessions
     }
 
-    bouts = (
-        supabase
-        .table("bouts")
-        .select("*")
-        .order("created_at")
-        .execute()
-        .data
-    )
+    bouts = sorted(fetch_all_rows("bouts"), key=lambda r: (clean_text(r.get("created_at")), r["id"]))
 
     bouts_by_session = {}
 
@@ -1291,8 +777,15 @@ def calculate_my_current_form(strength_data=None):
                     )
                 )
 
-                if not opponent_row:
+                if not opponent_row or bout.get("opponent_id") == me["id"]:
                     continue
+                try:
+                    sa, sb = int(bout["my_score"]), int(bout["opponent_score"])
+                    if min(sa, sb) < 0 or sa + sb == 0:
+                        continue
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    continue
+                bout = dict(bout, my_score=sa, opponent_score=sb)
 
                 rated_bouts.append(
                     (
@@ -2298,13 +1791,13 @@ if page == "🏠 Dashboard":
                         f"{rating_row['rating']:.0f}",
                         delta=(
                             f"{rating_row['last_comp_change']:+.0f} "
-                            "last comp"
+                            "last rated day"
                         ),
                     )
 
                 with col_c:
                     st.metric(
-                        "Confidence",
+                        "Evidence coverage",
                         f"{rating_row['confidence']:.0f}%",
                     )
 
@@ -2394,7 +1887,7 @@ if page == "🏠 Dashboard":
 
             with col_c:
                 st.metric(
-                    "Confidence",
+                    "Evidence coverage",
                     f"{form_row['confidence']:.0f}%",
                 )
 
@@ -3080,13 +2573,13 @@ elif page == "👤 Opponents":
                         f"{row['rating']:.0f}",
                         delta=(
                             f"{row['last_comp_change']:+.0f} "
-                            "last comp"
+                            "last rated day"
                         ),
                     )
 
                 with col3:
                     st.metric(
-                        "Confidence",
+                        "Evidence coverage",
                         f"{row['confidence']:.0f}%",
                     )
 
@@ -3165,7 +2658,7 @@ elif page == "👤 Opponents":
 
                 with col3:
                     st.metric(
-                        "Confidence",
+                        "Evidence coverage",
                         f"{form_row['confidence']:.0f}%",
                     )
 
@@ -4574,9 +4067,8 @@ elif page == "📈 Strength Rankings":
     st.header("📈 Strength Rankings")
 
     st.caption(
-        "Score-sensitive competition strength: both the winner and the touch share matter. "
-        "Recent performances count more strongly than older ones, and "
-        "competition category affects how strongly each result moves the rating."
+        "Whole-network competition strength: exact opponents, results and touches. "
+        "No points for event prestige, DE round, seeding or final placing."
     )
 
     weapon = st.selectbox(
@@ -4640,94 +4132,32 @@ elif page == "📈 Strength Rankings":
             established_count,
         )
 
-    with st.expander(
-        "How the strength rating works"
-    ):
-        st.write(
-            "Every fencer starts at **1500** for each weapon. "
-            "Only imported competition bouts affect this rating; "
-            "training and diary bouts do not."
-        )
+    if weapon_data["component_count"] > 1:
+        st.warning(f"There are {weapon_data['component_count']} disconnected opponent networks for this weapon. "
+                   "Ranks across these groups are provisional comparisons on a shared 1500 prior, not demonstrated relative strength.")
+    if weapon_data["undated_bouts"]:
+        st.caption(f"{weapon_data['undated_bouts']} undated bouts use full weight and are excluded from rating history.")
 
-        st.write(
-            "Poule bouts use a score-sensitive Elo-style update with **K = 32**. "
-            "Each result is 50% official win/loss and 50% share of touches scored. "
-            "A 4–5 loss therefore costs less than a 0–5 loss against the same opponent. "
-            "A dominant win counts more than a narrow win. Direct-elimination "
-            "bouts retain their 20% extra weight."
-        )
-
-        st.write(
-            "Rating change = K × (blended performance score − expected score) "
-            "× stage × recency × category. Against a substantially stronger "
-            "opponent, even a close loss can increase your rating; a narrow win "
-            "against a much weaker opponent can decrease it. Actual W/L records "
-            "and final placings are never changed. Matchup probabilities remain "
-            "rough Elo-style estimates, not calibrated win probabilities."
-        )
-
-        st.write(
-            f"Results are also **recency weighted**. A result from today "
-            f"has 100% influence; the recency component halves every "
-            f"{STRENGTH_RECENCY_HALF_LIFE_DAYS} days and approaches a "
-            f"{STRENGTH_RECENCY_FLOOR:.0%} floor. Old results therefore "
-            "still provide evidence, but recent form drives current strength."
-        )
-
-        st.write(
-            "**Competition category is weighted too.** "
-            "The current multipliers are: "
-            + " • ".join(
-                f"{label} {weight:.0%}"
-                for label, weight
-                in STRENGTH_CATEGORY_WEIGHTS.items()
-            )
-            + ". The Open value is the baseline. Novice and Age Group "
-            "results still teach the model something, but they cannot move "
-            "the main strength rating as much as an equivalent Open, State, "
-            "National, or International result."
-        )
-
-        st.write(
-            "The effective rating movement is therefore approximately "
-            "**Score-sensitive Elo update × DE/poule weight × recency weight × competition "
-            "category weight**."
-        )
-
-        st.write(
-            "**Age Group events currently use a 75% multiplier.** "
-            "That is deliberately above Novice but below Open: strong youth "
-            "results matter, while the model avoids assuming that an age-limited "
-            "field is identical in strength to an unrestricted Open field."
-        )
-
-        st.write(
-            f"The **recent form** record covers the last "
-            f"{STRENGTH_RECENT_FORM_DAYS} days. Confidence is based on "
-            "recency- and category-weighted effective bout volume, so a large "
-            "amount of fresh Open/State/National-level data produces a more "
-            "trustworthy current rating than the same amount of old, novice, or "
-            "Age Group-only data."
-        )
-
-        st.write(
-            "All poule bouts at a competition are treated as one rating "
-            "period, and each DE round is treated as its own rating period. "
-            "This prevents the arbitrary row order of a poule sheet from "
-            "changing the final ratings."
-        )
-
-        st.write(
-            "Final placing is displayed elsewhere but is **not scored again** "
-            "in the strength rating, because the individual bouts that caused "
-            "that placing are already included."
-        )
-
-        st.write(
-            f"A rating is marked **Established** after "
-            f"{STRENGTH_ESTABLISHED_BOUTS} competition bouts. "
-            "Before that it is **Provisional**."
-        )
+    with st.expander("How the strength rating works"):
+        st.write("Every scored competition bout links two exact fencer profiles. "
+                 "A regularised Bradley–Terry-style model fits the whole network simultaneously. "
+                 "New evidence about an opponent can change the interpretation of an older result.")
+        st.write("Performance is 50% official win/loss and 50% touch share. "
+                 "A 4–5 loss is stronger evidence than a 0–5 loss against the same person. "
+                 "The model compares this blended score with the expected performance for the two fitted abilities.")
+        st.write("Poules and DEs have equal base weight, regardless of format or event category. "
+                 "Final placing, seeding, competition prestige, and bracket progression never enter the fit.")
+        st.write(f"Recency is weighted with a {STRENGTH_RECENCY_HALF_LIFE_DAYS}-day half-life "
+                 f"and a {STRENGTH_RECENCY_FLOOR:.0%} floor. A symmetric prior gently shrinks sparse "
+                 "ratings toward 1500 so one result cannot produce an extreme estimate. "
+                 "The ACT filter changes the displayed fencers, not their evidence.")
+        st.write("Evidence coverage is a heuristic using weighted bout volume and unique opponents, "
+                 "not a statistical confidence probability. Ratings are provisional below 10 bouts or 5 unique opponents. "
+                 "Matchup estimates are approximate, not calibrated win probabilities.")
+        st.write("Historical ratings are refitted using only results available on each date. "
+                 "Last rated day change is the difference from the preceding dated network fit, "
+                 "not an additive change from individual bouts. Current ratings can move when other people compete.")
+        st.write("Training remains separate and can only change your private current-form estimate.")
 
     st.divider()
 
@@ -4849,10 +4279,10 @@ elif page == "📈 Strength Rankings":
                     "Rating": round(
                         row["rating"]
                     ),
-                    "Last comp Δ": (
+                    "Last rated day Δ": (
                         f"{row['last_comp_change']:+.0f}"
                     ),
-                    "Confidence": (
+                    "Evidence coverage": (
                         f"{row['confidence']:.0f}%"
                     ),
                     "Bouts": row["bouts"],
@@ -4886,24 +4316,13 @@ elif page == "📈 Strength Rankings":
             st.divider()
             st.subheader("Fencer rating detail")
 
-            fencer_lookup = {
-                row["name"]: row
-                for row in filtered
-            }
-
-            selected_name = st.selectbox(
-                "Fencer",
-                list(
-                    fencer_lookup.keys()
-                ),
-                key="strength_fencer_detail",
+            fencer_lookup = {row["fencer_id"]: row for row in filtered}
+            selected_fencer_id = st.selectbox(
+                "Fencer", list(fencer_lookup),
+                format_func=lambda fid: f"{fencer_lookup[fid]['name']} · {fencer_lookup[fid]['club'] or 'Club unknown'} (#{fid})",
+                key="strength_fencer_detail_v7",
             )
-
-            selected_rating = (
-                fencer_lookup[
-                    selected_name
-                ]
-            )
+            selected_rating = fencer_lookup[selected_fencer_id]
 
             col_a, col_b = st.columns(2)
 
@@ -4921,7 +4340,7 @@ elif page == "📈 Strength Rankings":
                     f"{selected_rating['rating']:.0f}",
                     delta=(
                         f"{selected_rating['last_comp_change']:+.0f} "
-                        "last comp"
+                        "last rated day"
                     ),
                 )
 
@@ -4935,7 +4354,7 @@ elif page == "📈 Strength Rankings":
 
             with col_d:
                 st.metric(
-                    "Rating confidence",
+                    "Evidence coverage",
                     f"{selected_rating['confidence']:.0f}%",
                 )
 
@@ -4994,9 +4413,24 @@ elif page == "📈 Strength Rankings":
                 )
             )
 
+            st.caption(f"{selected_rating['unique_opponents']} distinct opponents • "
+                       f"connected network: {selected_rating['component_size']} fencers")
+            st.subheader("Who this fencer has fenced")
+            st.caption("The expected performance uses both fencers' current fitted ratings. "
+                       "Above/below expectation is a retrospective diagnostic, not an independent prediction or additive rating change.")
+            evidence_rows = []
+            for e in reversed(selected_rating["opponent_evidence"]):
+                evidence_rows.append({"Date": e["date"], "Opponent": e["opponent"],
+                    "Opponent ID": e["opponent_id"], "Opponent rating": round(e["opponent_rating"]),
+                    "Score": e["score"], "Result": e["result"],
+                    "Performance": f"{e['actual']:.0%}", "Expected": f"{e['expected']:.0%}",
+                    "Vs expected": f"{100*e['residual']:+.1f} pp", "Recency": f"{e['weight']:.0%}",
+                    "Competition": e["competition"], "Stage": e["stage"]})
+            st.dataframe(pd.DataFrame(evidence_rows), hide_index=True, use_container_width=True)
+
             if rating_history:
                 st.subheader(
-                    "Rating history"
+                    "Historical network estimates"
                 )
 
                 chart_rows = []
@@ -5040,19 +4474,6 @@ elif page == "📈 Strength Rankings":
                         ),
                         "Change": (
                             f"{point['change']:+.1f}"
-                        ),
-                        "Category": point.get(
-                            "category",
-                            "Open",
-                        ),
-                        "Category weight": (
-                            f"{point.get('category_weight', 1.0):.0%}"
-                        ),
-                        "Recency weight": (
-                            f"{point.get('recency_weight', 1.0):.0%}"
-                        ),
-                        "Combined weight": (
-                            f"{point.get('combined_weight', 1.0):.0%}"
                         ),
                     })
 
@@ -5163,7 +4584,7 @@ elif page == "📊 My Form":
 
             with col4:
                 st.metric(
-                    "Confidence",
+                    "Evidence coverage",
                     f"{row['confidence']:.0f}%",
                 )
 
@@ -5305,8 +4726,8 @@ elif page == "📊 My Form":
                 )
 
                 st.write(
-                    "Your **current form** starts from the new score-sensitive competition "
-                    "rating; its existing training calculation is unchanged. It uses your training and lesson bouts "
+                    "Your **current form** starts from the whole-network competition "
+                    "rating; its existing win-based training calculation is unchanged. Its matchup and expected-win figures are rough estimates, not calibrated probabilities. It uses your training and lesson bouts "
                     "against opponents who already have competition ratings."
                 )
 
