@@ -266,10 +266,13 @@ def dedupe_competition_bout_rows(rows):
             unique_rows.append(row)
             continue
 
-        if signature in seen:
+        # Identical scores against the same opponent in different events
+        # are distinct bouts, not duplicate imports.
+        event_signature = (row.get("competition_id"), signature)
+        if event_signature in seen:
             continue
 
-        seen.add(signature)
+        seen.add(event_signature)
         unique_rows.append(row)
 
     return unique_rows
@@ -281,6 +284,8 @@ def dedupe_competition_bout_rows(rows):
 
 STRENGTH_START_RATING = 1500.0
 STRENGTH_K_FACTOR = 32.0
+# Blend the official result with share of touches scored.
+STRENGTH_TOUCH_SHARE_WEIGHT = 0.50
 STRENGTH_DE_MULTIPLIER = 1.20
 STRENGTH_ESTABLISHED_BOUTS = 10
 
@@ -325,6 +330,20 @@ def expected_score(rating_a, rating_b):
         1.0
         + 10.0 ** ((rating_b - rating_a) / 400.0)
     )
+
+
+def competition_performance_score(score_a, score_b):
+    """Symmetric score-sensitive Elo target; 0.5 for a tied bout.
+
+    Scores are normalized by total touches so 5-, 10- and 15-touch
+    formats remain comparable. Official win/loss records are unchanged.
+    """
+    if score_a < 0 or score_b < 0:
+        raise ValueError("Negative fencing score")
+    result = 1.0 if score_a > score_b else 0.0 if score_a < score_b else 0.5
+    total = score_a + score_b
+    touch_share = score_a / total if total else 0.5
+    return (1.0 - STRENGTH_TOUCH_SHARE_WEIGHT) * result + STRENGTH_TOUCH_SHARE_WEIGHT * touch_share
 
 
 def parse_competition_date(value):
@@ -464,15 +483,21 @@ def competition_category_weight(competition):
 
 
 def get_all_competition_bouts():
-    rows = (
-        supabase
-        .table("competition_bouts")
-        .select("*")
-        .order("id")
-        .execute()
-        .data
-    )
-
+    # Keyset pagination avoids silently losing bouts at the API row limit.
+    rows = []
+    last_id = None
+    while True:
+        query = supabase.table("competition_bouts").select("*")
+        if last_id is not None:
+            query = query.gt("id", last_id)
+        page_rows = query.order("id").limit(500).execute().data
+        if not page_rows:
+            break
+        rows.extend(page_rows)
+        next_id = page_rows[-1]["id"]
+        if last_id is not None and next_id <= last_id:
+            raise RuntimeError("Competition bout pagination failed to advance")
+        last_id = next_id
     return dedupe_competition_bout_rows(rows)
 
 
@@ -587,6 +612,12 @@ def strength_batch_update(
             actual_a = 0.5
             actual_b = 0.5
 
+        if score_a < 0 or score_b < 0:
+            continue
+
+        performance_a = competition_performance_score(score_a, score_b)
+        performance_b = 1.0 - performance_a
+
         expected_a = expected_score(
             snapshot[a_id],
             snapshot[b_id],
@@ -603,12 +634,12 @@ def strength_batch_update(
 
         deltas[a_id] += (
             k
-            * (actual_a - expected_a)
+            * (performance_a - expected_a)
         )
 
         deltas[b_id] += (
             k
-            * (actual_b - expected_b)
+            * (performance_b - expected_b)
         )
 
         competed.add(a_id)
@@ -712,7 +743,8 @@ def calculate_strength_rankings():
 
     Model:
     - All rated fencers start at 1500.
-    - Poule results use Elo K=32.
+    - Poule results use score-sensitive Elo-style updates (K=32).
+    - Rating targets blend 50% win/loss and 50% touch share.
     - DE results are weighted 20% more strongly.
     - Results are recency weighted: newer competitions move current
       strength more than older competitions.
@@ -4542,7 +4574,7 @@ elif page == "📈 Strength Rankings":
     st.header("📈 Strength Rankings")
 
     st.caption(
-        "Current-strength ranking from imported competition results. "
+        "Score-sensitive competition strength: both the winner and the touch share matter. "
         "Recent performances count more strongly than older ones, and "
         "competition category affects how strongly each result moves the rating."
     )
@@ -4618,9 +4650,20 @@ elif page == "📈 Strength Rankings":
         )
 
         st.write(
-            "Poule bouts use a standard Elo update with **K = 32**. "
-            "Direct-elimination bouts are weighted **20% more** because "
-            "they are longer knockout bouts."
+            "Poule bouts use a score-sensitive Elo-style update with **K = 32**. "
+            "Each result is 50% official win/loss and 50% share of touches scored. "
+            "A 4–5 loss therefore costs less than a 0–5 loss against the same opponent. "
+            "A dominant win counts more than a narrow win. Direct-elimination "
+            "bouts retain their 20% extra weight."
+        )
+
+        st.write(
+            "Rating change = K × (blended performance score − expected score) "
+            "× stage × recency × category. Against a substantially stronger "
+            "opponent, even a close loss can increase your rating; a narrow win "
+            "against a much weaker opponent can decrease it. Actual W/L records "
+            "and final placings are never changed. Matchup probabilities remain "
+            "rough Elo-style estimates, not calibrated win probabilities."
         )
 
         st.write(
@@ -4647,7 +4690,7 @@ elif page == "📈 Strength Rankings":
 
         st.write(
             "The effective rating movement is therefore approximately "
-            "**Elo result × DE/poule weight × recency weight × competition "
+            "**Score-sensitive Elo update × DE/poule weight × recency weight × competition "
             "category weight**."
         )
 
@@ -5262,8 +5305,8 @@ elif page == "📊 My Form":
                 )
 
                 st.write(
-                    "Your **current form** starts from that competition "
-                    "rating and then uses your training and lesson bouts "
+                    "Your **current form** starts from the new score-sensitive competition "
+                    "rating; its existing training calculation is unchanged. It uses your training and lesson bouts "
                     "against opponents who already have competition ratings."
                 )
 
